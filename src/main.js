@@ -7,7 +7,7 @@ const POSE_MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmar
 const video = document.querySelector("#camera");
 const uploadedPhoto = document.querySelector("#uploaded-photo");
 const canvas = document.querySelector("#stage");
-const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+const ctx = canvas.getContext("2d", { alpha: false });
 const welcomeOverlay = document.querySelector("#welcome-overlay");
 const startButton = document.querySelector("#start-button");
 const uploadInput = document.querySelector("#upload-input");
@@ -116,7 +116,7 @@ async function loadModel() {
       }
       state.landmarkerMode = "VIDEO";
       state.modelFailed = false;
-      setStatus("让我看看全身", "warn");
+      setStatus("对准脸和双肩", "warn");
       return state.poseLandmarker;
     } catch (error) {
       state.modelFailed = true;
@@ -167,7 +167,7 @@ async function startCamera() {
     video.srcObject = state.stream;
     await video.play();
     await setLandmarkerMode("VIDEO");
-    setStatus("让我看看全身", "warn");
+    setStatus("对准脸和双肩", "warn");
     loadModel();
   } catch (error) {
     console.error(error);
@@ -290,29 +290,70 @@ function distance(a, b) {
 
 function estimateBody(pose, transform) {
   const points = pose.map((point) => mapLandmark(point, transform));
-  const visible = points.filter((point, index) => index < 29 && point.visibility > 0.36);
-  if (visible.length < 10) return null;
+  const visible = points.filter((point, index) => index < 29 && point.visibility > 0.28);
+  if (visible.length < 6) return null;
 
   const leftShoulder = points[11];
   const rightShoulder = points[12];
   const leftHip = points[23];
   const rightHip = points[24];
+  const leftKnee = points[25];
+  const rightKnee = points[26];
   const leftAnkle = points[27];
   const rightAnkle = points[28];
   const nose = points[0];
-  const shouldersOk = leftShoulder.visibility > 0.35 && rightShoulder.visibility > 0.35;
-  const hipsOk = leftHip.visibility > 0.35 && rightHip.visibility > 0.35;
-  if (!shouldersOk || !hipsOk) return null;
+  const shouldersOk = leftShoulder.visibility > 0.28 && rightShoulder.visibility > 0.28;
+  if (!shouldersOk) return null;
 
   const shoulderCenter = averagePoint(leftShoulder, rightShoulder);
-  const hipCenter = averagePoint(leftHip, rightHip);
-  const centerX = shoulderCenter.x * 0.35 + hipCenter.x * 0.65;
   const shoulderSpan = distance(leftShoulder, rightShoulder);
-  const torsoLength = distance(shoulderCenter, hipCenter);
-  const top = nose.visibility > 0.35 ? nose.y - torsoLength * 0.34 : shoulderCenter.y - torsoLength * 0.62;
-  const anklesVisible = leftAnkle.visibility > 0.35 && rightAnkle.visibility > 0.35;
-  const bottom = anklesVisible ? Math.max(leftAnkle.y, rightAnkle.y) + torsoLength * 0.12 : Math.max(...visible.map((p) => p.y)) + torsoLength * 0.18;
-  const bodyHeight = Math.max(bottom - top, torsoLength * 2.8);
+  if (shoulderSpan < canvas.width * 0.055) return null;
+
+  const hipsVisible = leftHip.visibility > 0.27 && rightHip.visibility > 0.27;
+  const kneesVisible = leftKnee.visibility > 0.3 && rightKnee.visibility > 0.3;
+  const anklesVisible = leftAnkle.visibility > 0.32 && rightAnkle.visibility > 0.32;
+  const measuredHipCenter = hipsVisible ? averagePoint(leftHip, rightHip) : null;
+  const inferredTorsoLength = shoulderSpan * 1.28;
+  const measuredTorsoLength = measuredHipCenter ? distance(shoulderCenter, measuredHipCenter) : inferredTorsoLength;
+  const torsoLength = Math.min(
+    Math.max(measuredTorsoLength, shoulderSpan * 0.9),
+    shoulderSpan * 1.75,
+  );
+  const hipCenter = measuredHipCenter ?? {
+    x: shoulderCenter.x,
+    y: shoulderCenter.y + torsoLength,
+  };
+
+  // Pose Landmarker does not return the crown, so estimate it from the face and
+  // shoulder scale. This is enough to anchor a stable upper-body replacement.
+  const visibleFace = points.slice(0, 11).filter((point) => point.visibility > 0.28);
+  const faceTop = visibleFace.length ? Math.min(...visibleFace.map((point) => point.y)) : shoulderCenter.y - shoulderSpan * 0.42;
+  const top = Math.min(
+    faceTop - shoulderSpan * 0.22,
+    nose.visibility > 0.28 ? nose.y - shoulderSpan * 0.43 : shoulderCenter.y - shoulderSpan * 0.72,
+  );
+
+  let mode = "half";
+  let bottom;
+  if (anklesVisible) {
+    mode = "full";
+    bottom = Math.max(leftAnkle.y, rightAnkle.y) + torsoLength * 0.12;
+  } else if (kneesVisible) {
+    mode = "three-quarter";
+    bottom = Math.max(leftKnee.y, rightKnee.y) + torsoLength * 1.18;
+  } else if (hipsVisible) {
+    mode = "three-quarter";
+    bottom = hipCenter.y + torsoLength * 2.08;
+  } else {
+    // Half-body mode: synthesize the unseen belly and legs below the frame. The
+    // character remains live and naturally continues off-screen.
+    bottom = shoulderCenter.y + torsoLength * 3.02;
+  }
+
+  const bodyHeight = Math.max(bottom - top, shoulderSpan * 3.55);
+  const centerX = hipsVisible
+    ? shoulderCenter.x * 0.38 + hipCenter.x * 0.62
+    : shoulderCenter.x;
   const minX = Math.min(...visible.map((p) => p.x));
   const maxX = Math.max(...visible.map((p) => p.x));
   let shoulderAngle = Math.atan2(rightShoulder.y - leftShoulder.y, rightShoulder.x - leftShoulder.x);
@@ -333,9 +374,9 @@ function estimateBody(pose, transform) {
     y: (top + bottom) / 2,
     height: bodyHeight,
     shoulderSpan,
-    visibleWidth: maxX - minX,
+    visibleWidth: Math.max(maxX - minX, shoulderSpan * 1.08),
     angle: shoulderAngle,
-    fullBody: anklesVisible && bodyHeight > canvas.height * 0.48,
+    mode,
   };
 }
 
@@ -417,8 +458,9 @@ function renderFrame(now = performance.now()) {
     if (body) {
       drawFrog(body, now);
       bodyGuide.classList.add("found");
-      if (body.fullBody) setStatus("奶蛙附体中", "ready");
-      else setStatus("再站远一点，露出脚脚", "warn");
+      if (body.mode === "full") setStatus("实时 · 全身奶蛙", "ready");
+      else if (body.mode === "three-quarter") setStatus("实时 · 自动补全腿", "ready");
+      else setStatus("实时 · 半身奶蛙", "ready");
     } else {
       bodyGuide.classList.remove("found");
       if (state.modelFailed) {
@@ -432,7 +474,7 @@ function renderFrame(now = performance.now()) {
           angle: 0,
         }, now, true);
       } else if (state.started && state.poseLandmarker) {
-        setStatus("让我看看全身", "warn");
+        setStatus("让我看看脸和双肩", "warn");
       }
     }
   }
@@ -549,4 +591,7 @@ frog.addEventListener("error", () => {
 });
 
 resizeCanvas();
+// Warm up the tracking runtime before the camera permission tap. This removes
+// most of the first-use delay while keeping the camera closed until requested.
+window.setTimeout(loadModel, 250);
 if (frog.complete) renderFrame();
