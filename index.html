@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="theme-color" content="#f4c826" />
+    <meta name="description" content="把整个人变成一只圆滚滚奶蛙。" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+    <link rel="preconnect" href="https://storage.googleapis.com" crossorigin />
+    <title>奶蛙相机</title>
+  </head>
+  <body>
+    <main class="camera-shell" id="app">
+      <video id="camera" playsinline muted></video>
+      <img id="uploaded-photo" alt="上传的照片" />
+      <canvas id="stage" aria-label="奶蛙相机取景画面"></canvas>
+
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-eye" aria-hidden="true"></span>
+          <div>
+            <strong>奶蛙相机</strong>
+            <span>整只变 · BETA</span>
+          </div>
+        </div>
+        <button class="icon-button top-action" id="privacy-button" type="button" aria-label="隐私说明">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 19 6v5.2c0 4.7-2.8 7.8-7 9.3-4.2-1.5-7-4.6-7-9.3V6l7-2.5Z"/><path d="m9.2 12 1.8 1.8 3.8-4"/></svg>
+        </button>
+      </header>
+
+      <section class="tracking-hud" aria-live="polite">
+        <div class="status-pill" id="status-pill">
+          <span class="status-dot"></span>
+          <span id="status-text">准备变身</span>
+        </div>
+        <div class="body-guide" id="body-guide" aria-hidden="true">
+          <span class="guide-corner guide-tl"></span>
+          <span class="guide-corner guide-tr"></span>
+          <span class="guide-corner guide-bl"></span>
+          <span class="guide-corner guide-br"></span>
+          <div class="guide-person">
+            <span class="guide-head"></span>
+            <span class="guide-body"></span>
+          </div>
+          <p>让全身进入框框</p>
+        </div>
+      </section>
+
+      <section class="effect-picker" aria-label="选择奶蛙弹性">
+        <button class="effect-chip active" data-effect="soft" type="button">软乎乎</button>
+        <button class="effect-chip" data-effect="jelly" type="button">肚皮颤</button>
+        <button class="effect-chip" data-effect="wild" type="button">暴走蛙</button>
+      </section>
+
+      <footer class="camera-controls">
+        <label class="control-item" for="upload-input">
+          <span class="round-control">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h4l1.3-2h5.4l1.3 2h4v12H4z"/><circle cx="12" cy="12.5" r="3.5"/></svg>
+          </span>
+          <span>相册</span>
+        </label>
+        <input id="upload-input" type="file" accept="image/*" hidden />
+
+        <button class="shutter" id="shutter" type="button" aria-label="拍照">
+          <span></span>
+        </button>
+
+        <button class="control-item" id="flip-camera" type="button">
+          <span class="round-control">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M6.1 9a7 7 0 0 1 11.5-2.1L20 9M4 15l2.4 2.1A7 7 0 0 0 17.9 15"/></svg>
+          </span>
+          <span id="flip-label">翻转</span>
+        </button>
+      </footer>
+
+      <section class="welcome-overlay" id="welcome-overlay">
+        <div class="welcome-glow"></div>
+        <div class="welcome-card">
+          <span class="beta-tag">全身版特效</span>
+          <div class="hero-frog-wrap">
+            <img src="/assets/naiwa.png" class="hero-frog" alt="奶蛙角色" />
+            <span class="hero-spark spark-one">✦</span>
+            <span class="hero-spark spark-two">✦</span>
+          </div>
+          <h1>今天也要<br /><em>整只变奶蛙</em></h1>
+          <p>不是半奶蛙。头、肚子、细腿，一只都不能少。</p>
+          <button class="primary-button" id="start-button" type="button">
+            <span>打开相机开变</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+          </button>
+          <label class="secondary-upload" for="welcome-upload">先拿照片试试</label>
+          <input id="welcome-upload" type="file" accept="image/*" hidden />
+          <small>画面仅在你的设备上处理，不会上传</small>
+        </div>
+      </section>
+
+      <section class="result-overlay" id="result-overlay" hidden>
+        <div class="result-card">
+          <div class="result-title">
+            <div><span>变身成功</span><strong>这只蛙有点东西</strong></div>
+            <button class="close-button" id="close-result" type="button" aria-label="关闭">×</button>
+          </div>
+          <img id="result-image" alt="奶蛙照片成片" />
+          <div class="result-actions">
+            <button class="result-button ghost" id="retake-button" type="button">再拍一张</button>
+            <button class="result-button solid" id="save-button" type="button">保存成片</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="toast" id="toast" role="status" aria-live="polite"></section>
+
+      <dialog class="privacy-dialog" id="privacy-dialog">
+        <button class="close-button" id="close-privacy" type="button" aria-label="关闭">×</button>
+        <span class="dialog-icon">✓</span>
+        <h2>放心变蛙</h2>
+        <p>摄像头画面、人体关键点和照片合成都在当前设备完成。这个版本不上传人脸和照片。</p>
+        <button class="dialog-button" id="privacy-ok" type="button">知道啦</button>
+      </dialog>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "奶蛙相机",
+  "short_name": "奶蛙相机",
+  "description": "整只变奶蛙的手机相机",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#15160f",
+  "theme_color": "#f4c826",
+  "icons": [
+    {
+      "src": "assets/naiwa.png",
+      "sizes": "1024x1536",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
