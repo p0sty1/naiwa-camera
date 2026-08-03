@@ -221,10 +221,10 @@ button {
 
 .body-guide {
   position: absolute;
-  top: 18%;
+  top: 21%;
   left: 50%;
-  width: min(65vw, 310px);
-  height: min(58vh, 510px);
+  width: min(72vw, 330px);
+  height: min(43vh, 390px);
   transform: translateX(-50%);
   opacity: 0.78;
   transition: opacity 220ms ease, transform 220ms ease;
@@ -709,7 +709,7 @@ button {
   .welcome-card > p { margin: 8px 0 12px; }
   .secondary-upload { margin-top: 8px; }
   .welcome-card small { margin-top: 7px; }
-  .body-guide { height: 46vh; }
+  .body-guide { height: 38vh; }
 }
 
 @media (prefers-reduced-motion: reduce) {
