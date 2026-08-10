@@ -1,10 +1,12 @@
 import "./style.css";
 import { Avatar3D } from "./avatar3d.js";
+import { LandmarkStabilizer, measureHandGesture } from "./tracking.js";
 
 const MEDIAPIPE_MODULE = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/+esm";
 const MEDIAPIPE_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm";
 const POSE_MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
 const FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+const HAND_MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
 
 const video = document.querySelector("#camera");
 const uploadedPhoto = document.querySelector("#uploaded-photo");
@@ -32,6 +34,8 @@ const privacyDialog = document.querySelector("#privacy-dialog");
 
 const frog = new Image();
 frog.src = `${import.meta.env.BASE_URL}assets/naiwa.png`;
+const poseStabilizer = new LandmarkStabilizer({ minCutoff: 1.0, beta: 0.045 });
+const handStabilizers = new Map();
 
 const state = {
   stream: null,
@@ -39,20 +43,34 @@ const state = {
   sourceMode: "camera",
   poseLandmarker: null,
   faceLandmarker: null,
+  handLandmarker: null,
   landmarkerMode: "VIDEO",
   modelPromise: null,
+  detailPromise: null,
   modelFailed: false,
   latestPose: null,
   latestFace: null,
+  latestHands: [],
   smoothPose: null,
   latestPoseAt: 0,
   latestFaceAt: 0,
+  latestHandsAt: 0,
   lastVideoTime: -1,
   lastDetectionAt: 0,
   lastFaceDetectionAt: 0,
   lastFaceVideoTime: -1,
+  lastHandDetectionAt: 0,
+  lastHandVideoTime: -1,
   detecting: false,
   detectingFace: false,
+  detectingHands: false,
+  trackerBackend: "local",
+  trackerWorker: null,
+  workerReady: false,
+  workerBusy: false,
+  workerResolve: null,
+  workerReject: null,
+  pendingImageRefresh: false,
   animationId: 0,
   effect: "soft",
   captureUrl: null,
@@ -95,14 +113,198 @@ function resizeCanvas() {
   }
 }
 
+async function alignDetailMode(model) {
+  if (state.landmarkerMode !== "VIDEO") {
+    await model.setOptions({ runningMode: state.landmarkerMode });
+  }
+  return model;
+}
+
+function detectCurrentImageDetails() {
+  if (state.sourceMode !== "image" || !uploadedPhoto.complete || !uploadedPhoto.naturalWidth) return;
+  if (state.faceLandmarker) acceptFaceResult(state.faceLandmarker.detect(uploadedPhoto));
+  if (state.handLandmarker) acceptHandResult(state.handLandmarker.detect(uploadedPhoto));
+}
+
+async function loadDetailModels(vision, FaceLandmarker, HandLandmarker) {
+  try {
+    try {
+      state.faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: FACE_MODEL, delegate: "GPU" },
+        runningMode: "VIDEO",
+        numFaces: 1,
+        outputFaceBlendshapes: true,
+        outputFacialTransformationMatrixes: true,
+        minFaceDetectionConfidence: 0.45,
+        minFacePresenceConfidence: 0.45,
+        minTrackingConfidence: 0.45,
+      });
+    } catch (gpuError) {
+      console.warn("GPU face tracking unavailable, retrying on CPU", gpuError);
+      state.faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: FACE_MODEL, delegate: "CPU" },
+        runningMode: "VIDEO",
+        numFaces: 1,
+        outputFaceBlendshapes: true,
+        outputFacialTransformationMatrixes: true,
+        minFaceDetectionConfidence: 0.4,
+        minFacePresenceConfidence: 0.4,
+        minTrackingConfidence: 0.4,
+      });
+    }
+    await alignDetailMode(state.faceLandmarker);
+    detectCurrentImageDetails();
+  } catch (faceError) {
+    console.warn("Face expressions unavailable; continuing with body tracking", faceError);
+    state.faceLandmarker = null;
+  }
+
+  try {
+    try {
+      state.handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: HAND_MODEL, delegate: "GPU" },
+        runningMode: "VIDEO",
+        numHands: 2,
+        minHandDetectionConfidence: 0.45,
+        minHandPresenceConfidence: 0.42,
+        minTrackingConfidence: 0.42,
+      });
+    } catch (gpuError) {
+      console.warn("GPU hand tracking unavailable, retrying on CPU", gpuError);
+      state.handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: HAND_MODEL, delegate: "CPU" },
+        runningMode: "VIDEO",
+        numHands: 2,
+        minHandDetectionConfidence: 0.4,
+        minHandPresenceConfidence: 0.38,
+        minTrackingConfidence: 0.38,
+      });
+    }
+    await alignDetailMode(state.handLandmarker);
+    detectCurrentImageDetails();
+  } catch (handError) {
+    console.warn("Detailed hand tracking unavailable; continuing with pose wrists", handError);
+    state.handLandmarker = null;
+  }
+}
+
+function handleWorkerMessage(event) {
+  const message = event.data;
+  if (message.type === "ready") {
+    if (message.model === "pose") {
+      state.workerReady = true;
+      state.modelFailed = false;
+      state.landmarkerMode = "VIDEO";
+      state.workerResolve?.(true);
+      state.workerResolve = null;
+      state.workerReject = null;
+      setStatus("对准脸和双肩", "warn");
+    } else if (message.model === "details" && state.sourceMode === "image") {
+      state.pendingImageRefresh = true;
+      detectUploadedImageWorker();
+    }
+    return;
+  }
+  if (message.type === "result") {
+    const receivedAt = performance.now();
+    if (message.pose !== undefined) acceptPoseResult({ landmarks: message.pose }, receivedAt);
+    if (message.face !== undefined) acceptFaceResult(message.face);
+    if (message.hands !== undefined) acceptHandResult(message.hands, receivedAt);
+    avatarCanvas.dataset.inferenceMs = Number(message.inferenceMs ?? 0).toFixed(1);
+    state.workerBusy = false;
+    if (state.pendingImageRefresh && state.sourceMode === "image") {
+      state.pendingImageRefresh = false;
+      detectUploadedImageWorker();
+    }
+    return;
+  }
+  if (message.type === "frame-error") {
+    console.warn("Tracking worker skipped a frame", message.message);
+    state.workerBusy = false;
+    return;
+  }
+  if (message.type === "model-error") {
+    console.warn(`${message.model} tracking unavailable`, message.message);
+    return;
+  }
+  if (message.type === "fatal") {
+    const error = new Error(message.message);
+    state.workerReject?.(error);
+    state.workerReject = null;
+    state.workerResolve = null;
+    state.workerBusy = false;
+  }
+}
+
+function initializeTrackingWorker() {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./tracker.worker.js", import.meta.url));
+    state.trackerWorker = worker;
+    state.trackerBackend = "worker";
+    avatarCanvas.dataset.trackerBackend = "worker";
+    state.workerResolve = resolve;
+    state.workerReject = reject;
+    worker.addEventListener("message", handleWorkerMessage);
+    worker.addEventListener("error", (event) => reject(event.error ?? new Error(event.message)));
+    worker.postMessage({ type: "init" });
+  });
+}
+
+async function detectUploadedImageWorker() {
+  if (!state.workerReady || state.workerBusy || state.sourceMode !== "image") {
+    if (state.workerBusy && state.sourceMode === "image") state.pendingImageRefresh = true;
+    return;
+  }
+  state.workerBusy = true;
+  try {
+    const bitmap = await createImageBitmap(uploadedPhoto);
+    state.trackerWorker.postMessage({ type: "image", bitmap, timestamp: performance.now() }, [bitmap]);
+  } catch (error) {
+    state.workerBusy = false;
+    console.warn("Could not prepare uploaded image for tracking", error);
+  }
+}
+
+async function detectVideoWorker(now) {
+  if (!state.workerReady || state.workerBusy || video.readyState < 2) return;
+  if (video.currentTime === state.lastVideoTime || now - state.lastDetectionAt < 33) return;
+  state.workerBusy = true;
+  state.lastVideoTime = video.currentTime;
+  state.lastDetectionAt = now;
+  try {
+    const bitmap = await createImageBitmap(video);
+    state.trackerWorker.postMessage({ type: "frame", bitmap, timestamp: now }, [bitmap]);
+  } catch (error) {
+    state.workerBusy = false;
+    console.warn("Could not prepare camera frame for tracking", error);
+  }
+}
+
 async function loadModel() {
+  if (state.workerReady) return true;
   if (state.poseLandmarker) return state.poseLandmarker;
   if (state.modelPromise) return state.modelPromise;
 
   setStatus("正在叫醒奶蛙…", "warn");
   state.modelPromise = (async () => {
     try {
-      const { FilesetResolver, PoseLandmarker, FaceLandmarker } = await import(/* @vite-ignore */ MEDIAPIPE_MODULE);
+      if ("Worker" in window && "createImageBitmap" in window) {
+        try {
+          return await initializeTrackingWorker();
+        } catch (workerError) {
+          console.warn("Tracking worker unavailable, using main-thread fallback", workerError);
+          state.trackerWorker?.terminate();
+          state.trackerWorker = null;
+          state.trackerBackend = "local";
+          avatarCanvas.dataset.trackerBackend = "local";
+        }
+      }
+      const {
+        FilesetResolver,
+        PoseLandmarker,
+        FaceLandmarker,
+        HandLandmarker,
+      } = await import(/* @vite-ignore */ MEDIAPIPE_MODULE);
       const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM);
       try {
         state.poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
@@ -125,39 +327,10 @@ async function loadModel() {
         });
       }
 
-      try {
-        try {
-          state.faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
-            baseOptions: { modelAssetPath: FACE_MODEL, delegate: "GPU" },
-            runningMode: "VIDEO",
-            numFaces: 1,
-            outputFaceBlendshapes: true,
-            outputFacialTransformationMatrixes: true,
-            minFaceDetectionConfidence: 0.45,
-            minFacePresenceConfidence: 0.45,
-            minTrackingConfidence: 0.45,
-          });
-        } catch (gpuError) {
-          console.warn("GPU face tracking unavailable, retrying on CPU", gpuError);
-          state.faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
-            baseOptions: { modelAssetPath: FACE_MODEL, delegate: "CPU" },
-            runningMode: "VIDEO",
-            numFaces: 1,
-            outputFaceBlendshapes: true,
-            outputFacialTransformationMatrixes: true,
-            minFaceDetectionConfidence: 0.4,
-            minFacePresenceConfidence: 0.4,
-            minTrackingConfidence: 0.4,
-          });
-        }
-      } catch (faceError) {
-        // Body tracking is still useful on devices that cannot afford a second model.
-        console.warn("Face expressions unavailable; continuing with body tracking", faceError);
-        state.faceLandmarker = null;
-      }
       state.landmarkerMode = "VIDEO";
       state.modelFailed = false;
       setStatus("对准脸和双肩", "warn");
+      state.detailPromise ??= loadDetailModels(vision, FaceLandmarker, HandLandmarker);
       return state.poseLandmarker;
     } catch (error) {
       state.modelFailed = true;
@@ -172,10 +345,16 @@ async function loadModel() {
 }
 
 async function setLandmarkerMode(mode) {
+  if (state.trackerBackend === "worker" && state.trackerWorker) {
+    state.landmarkerMode = mode;
+    state.trackerWorker.postMessage({ type: "mode", mode });
+    return;
+  }
   if (!state.poseLandmarker || state.landmarkerMode === mode) return;
   await Promise.all([
     state.poseLandmarker.setOptions({ runningMode: mode }),
     state.faceLandmarker?.setOptions({ runningMode: mode }),
+    state.handLandmarker?.setOptions({ runningMode: mode }),
   ]);
   state.landmarkerMode = mode;
 }
@@ -193,9 +372,13 @@ async function startCamera() {
   state.sourceMode = "camera";
   state.latestPose = null;
   state.latestFace = null;
+  state.latestHands = [];
   state.smoothPose = null;
   state.lastVideoTime = -1;
   state.lastFaceVideoTime = -1;
+  state.lastHandVideoTime = -1;
+  poseStabilizer.reset();
+  handStabilizers.clear();
   flipLabel.textContent = "翻转";
   dismissWelcome();
   setStatus("正在打开相机…", "warn");
@@ -239,7 +422,10 @@ async function useUploadedFile(file) {
   state.sourceMode = "image";
   state.latestPose = null;
   state.latestFace = null;
+  state.latestHands = [];
   state.smoothPose = null;
+  poseStabilizer.reset();
+  handStabilizers.clear();
   flipLabel.textContent = "相机";
   setStatus("正在识别照片…", "warn");
 
@@ -247,10 +433,15 @@ async function useUploadedFile(file) {
   if (model) {
     try {
       await setLandmarkerMode("IMAGE");
-      const result = model.detect(uploadedPhoto);
-      acceptPoseResult(result);
-      if (state.faceLandmarker) acceptFaceResult(state.faceLandmarker.detect(uploadedPhoto));
-      if (!state.latestPose) setStatus("没看清人，换张全身照试试", "warn");
+      if (state.trackerBackend === "worker") {
+        await detectUploadedImageWorker();
+      } else {
+        const result = model.detect(uploadedPhoto);
+        acceptPoseResult(result);
+        if (state.faceLandmarker) acceptFaceResult(state.faceLandmarker.detect(uploadedPhoto));
+        if (state.handLandmarker) acceptHandResult(state.handLandmarker.detect(uploadedPhoto));
+        if (!state.latestPose) setStatus("没看清人，换张全身照试试", "warn");
+      }
     } catch (error) {
       console.error(error);
       state.modelFailed = true;
@@ -259,30 +450,16 @@ async function useUploadedFile(file) {
   }
 }
 
-function smoothLandmarks(landmarks) {
-  if (!state.smoothPose || state.smoothPose.length !== landmarks.length) {
-    state.smoothPose = landmarks.map((point) => ({ ...point }));
-    return state.smoothPose;
-  }
-
-  const alpha = 0.38;
-  state.smoothPose = landmarks.map((point, index) => {
-    const previous = state.smoothPose[index];
-    return {
-      ...point,
-      x: previous.x + (point.x - previous.x) * alpha,
-      y: previous.y + (point.y - previous.y) * alpha,
-      z: previous.z + (point.z - previous.z) * alpha,
-    };
-  });
+function smoothLandmarks(landmarks, timestamp = performance.now()) {
+  state.smoothPose = poseStabilizer.filter(landmarks, timestamp);
   return state.smoothPose;
 }
 
-function acceptPoseResult(result) {
+function acceptPoseResult(result, timestamp = performance.now()) {
   if (result?.landmarks?.[0]) {
-    state.latestPose = smoothLandmarks(result.landmarks[0]);
-    state.latestPoseAt = performance.now();
-  } else {
+    state.latestPose = smoothLandmarks(result.landmarks[0], timestamp);
+    state.latestPoseAt = timestamp;
+  } else if (state.sourceMode === "image") {
     state.latestPose = null;
     state.smoothPose = null;
   }
@@ -304,6 +481,34 @@ function acceptFaceResult(result) {
     matrix: result?.facialTransformationMatrixes?.[0] ?? null,
   };
   state.latestFaceAt = performance.now();
+}
+
+function acceptHandResult(result, timestamp = performance.now()) {
+  const landmarks = result?.landmarks ?? [];
+  if (!landmarks.length) {
+    if (state.sourceMode === "image") state.latestHands = [];
+    avatarCanvas.dataset.detectedHands = "0";
+    return;
+  }
+
+  state.latestHands = landmarks.map((handLandmarks, index) => {
+    const handedness = result?.handedness?.[index]?.[0];
+    const label = handedness?.categoryName || handedness?.displayName || `Hand${index}`;
+    const key = `${label}:${index}`;
+    if (!handStabilizers.has(key)) {
+      handStabilizers.set(key, new LandmarkStabilizer({ minCutoff: 1.18, beta: 0.065 }));
+    }
+    const filtered = handStabilizers.get(key).filter(handLandmarks, timestamp, () => handedness?.score ?? 0.8);
+    return {
+      label,
+      score: handedness?.score ?? 0.7,
+      landmarks: filtered,
+      worldLandmarks: result?.worldLandmarks?.[index] ?? [],
+      gesture: measureHandGesture(filtered),
+    };
+  });
+  state.latestHandsAt = timestamp;
+  avatarCanvas.dataset.detectedHands = String(state.latestHands.length);
 }
 
 function getSource() {
@@ -347,6 +552,39 @@ function mapLandmark(point, transform) {
   };
 }
 
+function mapHands(hands, transform, posePoints) {
+  const candidates = (hands ?? []).map((hand, index) => ({
+    ...hand,
+    index,
+    landmarks: hand.landmarks.map((point) => mapLandmark(point, transform)),
+  }));
+  const wrists = { Left: posePoints[15], Right: posePoints[16] };
+  const choices = candidates.flatMap((hand) => ["Left", "Right"].map((side) => ({
+    hand,
+    side,
+    distance: distance(hand.landmarks[0], wrists[side]),
+  }))).sort((a, b) => a.distance - b.distance);
+  const assignedHands = new Set();
+  const assignedSides = new Set();
+  const output = [];
+
+  for (const choice of choices) {
+    if (assignedHands.has(choice.hand.index) || assignedSides.has(choice.side)) continue;
+    assignedHands.add(choice.hand.index);
+    assignedSides.add(choice.side);
+    const wristDepth = wrists[choice.side]?.z ?? 0;
+    output.push({
+      ...choice.hand,
+      side: choice.side,
+      landmarks: choice.hand.landmarks.map((point) => ({
+        ...point,
+        z: wristDepth + (point.z ?? 0),
+      })),
+    });
+  }
+  return output;
+}
+
 function averagePoint(a, b) {
   return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 }
@@ -355,7 +593,7 @@ function distance(a, b) {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-function estimateBody(pose, transform) {
+function estimateBody(pose, transform, hands = []) {
   const points = pose.map((point) => mapLandmark(point, transform));
   const visible = points.filter((point, index) => index < 29 && point.visibility > 0.28);
   if (visible.length < 6) return null;
@@ -445,6 +683,7 @@ function estimateBody(pose, transform) {
     angle: shoulderAngle,
     mode,
     points,
+    hands: mapHands(hands, transform, points),
     motion: state.motion,
   };
 }
@@ -525,9 +764,18 @@ function renderFrame(now = performance.now()) {
   }
 
   if (transform) {
-    const poseFresh = state.latestPose && (state.sourceMode === "image" || now - state.latestPoseAt < 800);
-    const body = poseFresh ? estimateBody(state.latestPose, transform) : null;
+    const poseFresh = state.latestPose && (state.sourceMode === "image" || now - state.latestPoseAt < 1800);
+    const handsFresh = state.latestHands.length
+      && (state.sourceMode === "image" || now - state.latestHandsAt < 2200);
+    const body = poseFresh ? estimateBody(
+      state.latestPose,
+      transform,
+      handsFresh ? state.latestHands : [],
+    ) : null;
     if (body) {
+      avatarCanvas.dataset.hands = String(body.hands?.length ?? 0);
+      avatarCanvas.dataset.centerX = body.x.toFixed(2);
+      avatarCanvas.dataset.centerY = body.y.toFixed(2);
       const faceFresh = state.latestFace && (state.sourceMode === "image" || now - state.latestFaceAt < 800);
       const rendered3D = avatar3D.render(
         body,
@@ -542,6 +790,7 @@ function renderFrame(now = performance.now()) {
       else if (body.mode === "three-quarter") setStatus("实时 · 自动补全腿", "ready");
       else setStatus("实时 · 半身奶蛙", "ready");
     } else {
+      avatarCanvas.dataset.hands = "0";
       avatar3D.clear();
       bodyGuide.classList.remove("found");
       if (state.modelFailed) {
@@ -554,15 +803,19 @@ function renderFrame(now = performance.now()) {
           visibleWidth: canvas.width * 0.48,
           angle: 0,
         }, now, true);
-      } else if (state.started && state.poseLandmarker) {
+      } else if (state.started && (state.poseLandmarker || state.workerReady)) {
         setStatus("让我看看脸和双肩", "warn");
       }
     }
   }
 
   if (state.sourceMode === "camera") {
-    detectVideoPose(now);
-    detectVideoFace(now);
+    if (state.trackerBackend === "worker") detectVideoWorker(now);
+    else {
+      detectVideoPose(now);
+      detectVideoFace(now);
+      detectVideoHands(now);
+    }
   }
   state.animationId = requestAnimationFrame(renderFrame);
 }
@@ -575,11 +828,26 @@ async function detectVideoPose(now) {
   state.lastDetectionAt = now;
   try {
     const result = state.poseLandmarker.detectForVideo(video, now);
-    acceptPoseResult(result);
+    acceptPoseResult(result, now);
   } catch (error) {
     console.warn("Pose frame skipped", error);
   } finally {
     state.detecting = false;
+  }
+}
+
+async function detectVideoHands(now) {
+  if (!state.handLandmarker || state.landmarkerMode !== "VIDEO" || state.detectingHands || video.readyState < 2) return;
+  if (video.currentTime === state.lastHandVideoTime || now - state.lastHandDetectionAt < 66) return;
+  state.detectingHands = true;
+  state.lastHandVideoTime = video.currentTime;
+  state.lastHandDetectionAt = now;
+  try {
+    acceptHandResult(state.handLandmarker.detectForVideo(video, now), now);
+  } catch (error) {
+    console.warn("Hand frame skipped", error);
+  } finally {
+    state.detectingHands = false;
   }
 }
 
@@ -682,6 +950,10 @@ window.addEventListener("beforeunload", () => {
   stopCamera();
   clearUploadUrl();
   if (state.captureUrl) URL.revokeObjectURL(state.captureUrl);
+  state.poseLandmarker?.close();
+  state.faceLandmarker?.close();
+  state.handLandmarker?.close();
+  state.trackerWorker?.postMessage({ type: "close" });
   avatar3D.dispose();
 });
 

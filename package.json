@@ -8,7 +8,8 @@
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
     "generate:avatar": "node scripts/generate-avatar.mjs",
-    "validate:avatar": "node scripts/validate-avatar.mjs"
+    "validate:avatar": "node scripts/validate-avatar.mjs",
+    "validate:motion": "node scripts/validate-motion.mjs"
   },
   "dependencies": {
     "three": "^0.185.1"

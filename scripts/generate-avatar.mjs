@@ -31,21 +31,24 @@ globalThis.FileReader ??= class FileReader {
 };
 
 const OUTPUT_PATH = new URL("../public/assets/naiwa-rig.glb", import.meta.url);
-const yellow = new THREE.MeshStandardMaterial({
+const yellow = new THREE.MeshPhysicalMaterial({
   name: "NaiwaYellow",
-  color: 0xf7c52f,
-  roughness: 0.78,
+  color: 0xffc62f,
+  roughness: 0.72,
   metalness: 0,
+  clearcoat: 0.12,
+  clearcoatRoughness: 0.8,
 });
-const bellyMaterial = new THREE.MeshStandardMaterial({
+const bellyMaterial = new THREE.MeshPhysicalMaterial({
   name: "CreamBelly",
-  color: 0xffe8ad,
-  roughness: 0.92,
+  color: 0xffe7ad,
+  roughness: 0.88,
   metalness: 0,
+  clearcoat: 0.06,
 });
 const green = new THREE.MeshStandardMaterial({
   name: "EyeRingGreen",
-  color: 0x9bc66e,
+  color: 0x83bd62,
   roughness: 0.68,
   metalness: 0,
 });
@@ -61,6 +64,10 @@ const black = new THREE.MeshStandardMaterial({
   roughness: 0.7,
   metalness: 0,
 });
+
+function clamp(value, min, max) {
+  return Math.min(Math.max(value, min), max);
+}
 
 function makeBone(name, position) {
   const bone = new THREE.Bone();
@@ -82,6 +89,10 @@ function createRig() {
   const rightUpperArm = makeBone("RightUpperArm", new THREE.Vector3(-0.86, 0.22, 0));
   const rightLowerArm = makeBone("RightLowerArm", new THREE.Vector3(0, -0.82, 0));
   const rightHand = makeBone("RightHand", new THREE.Vector3(0, -0.68, 0));
+  const leftThumb = makeBone("LeftThumb", new THREE.Vector3(0.12, -0.08, 0.02));
+  const leftFingers = makeBone("LeftFingers", new THREE.Vector3(0, -0.16, 0));
+  const rightThumb = makeBone("RightThumb", new THREE.Vector3(-0.12, -0.08, 0.02));
+  const rightFingers = makeBone("RightFingers", new THREE.Vector3(0, -0.16, 0));
 
   const leftUpperLeg = makeBone("LeftUpperLeg", new THREE.Vector3(0.34, -0.43, 0));
   const leftLowerLeg = makeBone("LeftLowerLeg", new THREE.Vector3(0, -0.92, 0));
@@ -96,8 +107,10 @@ function createRig() {
   neck.add(head);
   leftUpperArm.add(leftLowerArm);
   leftLowerArm.add(leftHand);
+  leftHand.add(leftThumb, leftFingers);
   rightUpperArm.add(rightLowerArm);
   rightLowerArm.add(rightHand);
+  rightHand.add(rightThumb, rightFingers);
   leftUpperLeg.add(leftLowerLeg);
   leftLowerLeg.add(leftFoot);
   rightUpperLeg.add(rightLowerLeg);
@@ -112,9 +125,13 @@ function createRig() {
     leftUpperArm,
     leftLowerArm,
     leftHand,
+    leftThumb,
+    leftFingers,
     rightUpperArm,
     rightLowerArm,
     rightHand,
+    rightThumb,
+    rightFingers,
     leftUpperLeg,
     leftLowerLeg,
     leftFoot,
@@ -149,10 +166,14 @@ function createBodyGeometry(rig) {
     const originalX = position.getX(i);
     const originalY = position.getY(i);
     const originalZ = position.getZ(i);
-    const taper = 0.82 + (1 - Math.abs(originalY)) * 0.24;
-    const x = originalX * 1.08 * taper;
-    const y = originalY * 1.32 + 0.43;
-    const z = originalZ * 0.73 * taper;
+    const vertical = (originalY + 1) / 2;
+    const bellyBulge = Math.sin(Math.PI * clamp(vertical * 0.92, 0, 1));
+    const shoulderTaper = THREE.MathUtils.lerp(1.16, 0.76, clamp((originalY + 0.1) / 1.1, 0, 1));
+    const lowerPear = THREE.MathUtils.lerp(1.08, 0.88, clamp((-originalY - 0.48) / 0.52, 0, 1));
+    const profile = (0.84 + bellyBulge * 0.22) * shoulderTaper * lowerPear;
+    const x = originalX * 1.12 * profile;
+    const y = originalY * 1.38 + 0.36;
+    const z = originalZ * 0.78 * (0.9 + bellyBulge * 0.15);
     position.setXYZ(i, x, y, z);
 
     if (y < 0.05) {
@@ -245,23 +266,24 @@ function createFace(headBone) {
   createEye(headBone, "Left");
   createEye(headBone, "Right");
 
-  const mouthGeometry = new THREE.BoxGeometry(0.34, 0.065, 0.055, 5, 1, 1);
+  const mouthGeometry = new THREE.SphereGeometry(1, 28, 16);
   const mouth = new THREE.Mesh(mouthGeometry, black);
   mouth.name = "Mouth";
-  mouth.position.set(0, 0.18, 0.505);
+  mouth.position.set(0, 0.12, 0.525);
+  mouth.scale.set(0.19, 0.042, 0.035);
   headBone.add(mouth);
   addRelativeMorphTargets(mouth, [
     {
       name: "jawOpen",
-      offset: (x, y) => new THREE.Vector3(0, Math.sign(y || 1) * 0.105, 0.012),
+      offset: (x, y) => new THREE.Vector3(0, Math.sign(y || 1) * 0.72, Math.abs(y) * 0.06),
     },
     {
       name: "mouthSmileLeft",
-      offset: (x) => new THREE.Vector3(0, x > 0 ? Math.abs(x) * 0.34 : 0, 0),
+      offset: (x) => new THREE.Vector3(0, x > 0 ? Math.abs(x) * 0.36 : 0, 0),
     },
     {
       name: "mouthSmileRight",
-      offset: (x) => new THREE.Vector3(0, x < 0 ? Math.abs(x) * 0.34 : 0, 0),
+      offset: (x) => new THREE.Vector3(0, x < 0 ? Math.abs(x) * 0.36 : 0, 0),
     },
   ]);
 }
@@ -270,8 +292,8 @@ function createBelly(spineBone) {
   const geometry = new THREE.SphereGeometry(1, 36, 24);
   const belly = new THREE.Mesh(geometry, bellyMaterial);
   belly.name = "BellyPatch";
-  belly.position.set(0, 0.03, 0.69);
-  belly.scale.set(0.82, 0.94, 0.07);
+  belly.position.set(0, -0.02, 0.735);
+  belly.scale.set(0.86, 1.0, 0.065);
   belly.castShadow = false;
   spineBone.add(belly);
   addRelativeMorphTargets(belly, [{
@@ -281,12 +303,29 @@ function createBelly(spineBone) {
   return belly;
 }
 
+function createMitten(handBone, side) {
+  const sign = side === "Left" ? 1 : -1;
+  makeEndMesh(
+    handBone,
+    `${side}PalmMesh`,
+    new THREE.Vector3(0.17, 0.2, 0.145),
+    charcoal,
+    new THREE.Vector3(0, -0.1, 0),
+  );
+  const fingers = handBone.getObjectByName(`${side}Fingers`);
+  const thumb = handBone.getObjectByName(`${side}Thumb`);
+  makeLimb(fingers, `${side}FingersMesh`, 0.18, 0.1, 0.075, charcoal);
+  const thumbMesh = makeLimb(thumb, `${side}ThumbMesh`, 0.15, 0.075, 0.055, charcoal);
+  thumb.rotation.z = sign * 0.62;
+  thumbMesh.position.y = -0.075;
+}
+
 function buildAvatar() {
   const scene = new THREE.Scene();
   scene.name = "NaiwaAvatarScene";
   scene.userData = {
     asset: "NaiwaCameraRig",
-    version: 1,
+    version: 2,
     coordinateSystem: "Y_UP_Z_FORWARD",
     occlusion: "BodyOccluderProxy plus pose-driven limb depth",
   };
@@ -318,10 +357,21 @@ function buildAvatar() {
   occluder.userData = { role: "depthOnlyOccluder", enableAtRuntime: true };
   avatar.add(occluder);
 
-  const headMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 40, 28), yellow);
+  const headGeometry = new THREE.SphereGeometry(1, 48, 32);
+  const headPosition = headGeometry.getAttribute("position");
+  for (let index = 0; index < headPosition.count; index += 1) {
+    const x = headPosition.getX(index);
+    const y = headPosition.getY(index);
+    const z = headPosition.getZ(index);
+    const pear = THREE.MathUtils.lerp(1.05, 0.82, clamp((y + 1) / 2, 0, 1));
+    const muzzle = Math.max(0, 1 - Math.abs(y + 0.08) * 1.8) * Math.max(z, 0) * 0.08;
+    headPosition.setXYZ(index, x * pear, y, z + muzzle);
+  }
+  headGeometry.computeVertexNormals();
+  const headMesh = new THREE.Mesh(headGeometry, yellow);
   headMesh.name = "HeadMesh";
   headMesh.position.set(0, 0.35, 0);
-  headMesh.scale.set(0.55, 0.72, 0.53);
+  headMesh.scale.set(0.58, 0.76, 0.55);
   headMesh.castShadow = true;
   rig.named.Head.add(headMesh);
 
@@ -332,15 +382,15 @@ function buildAvatar() {
   makeLimb(rig.named.LeftLowerArm, "LeftLowerArmMesh", 0.68, 0.135, 0.105, yellow);
   makeLimb(rig.named.RightUpperArm, "RightUpperArmMesh", 0.82, 0.17, 0.135, yellow);
   makeLimb(rig.named.RightLowerArm, "RightLowerArmMesh", 0.68, 0.135, 0.105, yellow);
-  makeEndMesh(rig.named.LeftHand, "LeftHandMesh", new THREE.Vector3(0.18, 0.24, 0.15), charcoal, new THREE.Vector3(0, -0.17, 0));
-  makeEndMesh(rig.named.RightHand, "RightHandMesh", new THREE.Vector3(0.18, 0.24, 0.15), charcoal, new THREE.Vector3(0, -0.17, 0));
+  createMitten(rig.named.LeftHand, "Left");
+  createMitten(rig.named.RightHand, "Right");
 
-  makeLimb(rig.named.LeftUpperLeg, "LeftUpperLegMesh", 0.92, 0.25, 0.17, yellow);
-  makeLimb(rig.named.LeftLowerLeg, "LeftLowerLegMesh", 0.82, 0.17, 0.105, yellow);
-  makeLimb(rig.named.RightUpperLeg, "RightUpperLegMesh", 0.92, 0.25, 0.17, yellow);
-  makeLimb(rig.named.RightLowerLeg, "RightLowerLegMesh", 0.82, 0.17, 0.105, yellow);
-  makeEndMesh(rig.named.LeftFoot, "LeftFootMesh", new THREE.Vector3(0.18, 0.12, 0.28), charcoal, new THREE.Vector3(0, -0.11, 0.17));
-  makeEndMesh(rig.named.RightFoot, "RightFootMesh", new THREE.Vector3(0.18, 0.12, 0.28), charcoal, new THREE.Vector3(0, -0.11, 0.17));
+  makeLimb(rig.named.LeftUpperLeg, "LeftUpperLegMesh", 0.92, 0.19, 0.13, yellow);
+  makeLimb(rig.named.LeftLowerLeg, "LeftLowerLegMesh", 0.82, 0.13, 0.075, yellow);
+  makeLimb(rig.named.RightUpperLeg, "RightUpperLegMesh", 0.92, 0.19, 0.13, yellow);
+  makeLimb(rig.named.RightLowerLeg, "RightLowerLegMesh", 0.82, 0.13, 0.075, yellow);
+  makeEndMesh(rig.named.LeftFoot, "LeftFootMesh", new THREE.Vector3(0.15, 0.095, 0.27), charcoal, new THREE.Vector3(0, -0.1, 0.17));
+  makeEndMesh(rig.named.RightFoot, "RightFootMesh", new THREE.Vector3(0.15, 0.095, 0.27), charcoal, new THREE.Vector3(0, -0.1, 0.17));
 
   avatar.traverse((object) => {
     if (object.isMesh) {

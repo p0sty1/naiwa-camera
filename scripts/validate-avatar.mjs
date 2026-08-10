@@ -31,8 +31,8 @@ if (!document) throw new Error("GLB is missing its JSON chunk");
 const nodeNames = new Set((document.nodes ?? []).map((node) => node.name).filter(Boolean));
 const requiredBones = [
   "Hips", "Spine", "Chest", "Neck", "Head",
-  "LeftUpperArm", "LeftLowerArm", "LeftHand",
-  "RightUpperArm", "RightLowerArm", "RightHand",
+  "LeftUpperArm", "LeftLowerArm", "LeftHand", "LeftThumb", "LeftFingers",
+  "RightUpperArm", "RightLowerArm", "RightHand", "RightThumb", "RightFingers",
   "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
   "RightUpperLeg", "RightLowerLeg", "RightFoot",
 ];
