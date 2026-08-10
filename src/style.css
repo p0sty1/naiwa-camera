@@ -70,6 +70,15 @@ button {
   background: #202116;
 }
 
+#avatar-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
 .topbar {
   position: absolute;
   z-index: 4;
