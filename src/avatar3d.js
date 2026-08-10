@@ -2,7 +2,6 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
 const FRAME_HEIGHT = 5;
-const DOWN_AXIS = new THREE.Vector3(0, -1, 0);
 
 function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max);
@@ -36,6 +35,40 @@ function averageDepth(points, indices) {
   return available.reduce((sum, point) => sum + (point.z ?? 0), 0) / available.length;
 }
 
+function pointDistance(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+export function solveTwoBoneIK(start, middle, end, lengths, maxBend = 2.7) {
+  if (!start || !middle || !end) return null;
+  const observedUpper = Math.max(pointDistance(start, middle), 0.001);
+  const observedLower = Math.max(pointDistance(middle, end), 0.001);
+  const upper = Math.max(lengths?.upper ?? observedUpper, 0.001);
+  const lower = Math.max(lengths?.lower ?? observedLower, 0.001);
+  const targetDistance = clamp(pointDistance(start, end), Math.abs(upper - lower) + 0.001, upper + lower - 0.001);
+  const targetAngle = segmentAngle(start, end);
+  const measuredRoot = segmentAngle(start, middle);
+  const measuredChild = segmentAngle(middle, end);
+  const measuredBend = shortestAngleDelta(measuredRoot, measuredChild);
+  const bendSign = Math.sign(measuredBend) || 1;
+  const rootOffset = Math.acos(clamp(
+    (upper ** 2 + targetDistance ** 2 - lower ** 2) / (2 * upper * targetDistance),
+    -1,
+    1,
+  ));
+  const bend = Math.acos(clamp(
+    (targetDistance ** 2 - upper ** 2 - lower ** 2) / (2 * upper * lower),
+    -1,
+    1,
+  ));
+  return {
+    root: targetAngle - bendSign * rootOffset,
+    child: bendSign * clamp(bend, 0.015, maxBend),
+    observedUpper,
+    observedLower,
+  };
+}
+
 export class Avatar3D {
   constructor(canvas) {
     this.canvas = canvas;
@@ -54,16 +87,16 @@ export class Avatar3D {
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.toneMappingExposure = 0.9;
 
-    const hemi = new THREE.HemisphereLight(0xfff7d7, 0x53627b, 2.5);
+    const hemi = new THREE.HemisphereLight(0xfff7d7, 0x53627b, 1.8);
     hemi.name = "AvatarHemisphereLight";
     this.scene.add(hemi);
-    const key = new THREE.DirectionalLight(0xffffff, 3.4);
+    const key = new THREE.DirectionalLight(0xffffff, 2.4);
     key.name = "AvatarKeyLight";
     key.position.set(-3.5, 5, 7);
     this.scene.add(key);
-    const fill = new THREE.DirectionalLight(0xffd86f, 1.25);
+    const fill = new THREE.DirectionalLight(0xffd86f, 0.8);
     fill.name = "AvatarFillLight";
     fill.position.set(4, 1, 4);
     this.scene.add(fill);
@@ -72,6 +105,7 @@ export class Avatar3D {
     this.bones = {};
     this.rest = {};
     this.morphs = new Map();
+    this.chainLengths = new Map();
     this.ready = false;
     this.failed = false;
     this.modelHeight = 4.8;
@@ -93,6 +127,7 @@ export class Avatar3D {
           this.rest[object.name] = {
             position: object.position.clone(),
             quaternion: object.quaternion.clone(),
+            rotation: object.rotation.clone(),
           };
         }
 
@@ -150,11 +185,22 @@ export class Avatar3D {
     this.renderer.setSize(width, height, false);
   }
 
-  setBoneAngle(name, target, strength = 0.42) {
+  setBoneAngle(name, target, strength = 0.42, min = -Math.PI, max = Math.PI) {
     const bone = this.bones[name];
     if (!bone) return;
-    const next = bone.rotation.z + shortestAngleDelta(bone.rotation.z, target) * strength;
-    bone.rotation.z = next;
+    const constrainedTarget = clamp(target, min, max);
+    const next = bone.rotation.z + shortestAngleDelta(bone.rotation.z, constrainedTarget) * strength;
+    bone.rotation.z = clamp(next, min, max);
+  }
+
+  setBoneAxis(name, axis, target, strength = 0.38, min = -Math.PI, max = Math.PI) {
+    const bone = this.bones[name];
+    if (!bone) return;
+    bone.rotation[axis] = clamp(
+      THREE.MathUtils.lerp(bone.rotation[axis], clamp(target, min, max), strength),
+      min,
+      max,
+    );
   }
 
   setBoneDepth(name, target, strength = 0.35) {
@@ -177,7 +223,7 @@ export class Avatar3D {
     }
   }
 
-  driveChain(points, names, indices, torsoDepth) {
+  driveChain(points, names, indices, torsoDepth, kind = "arm") {
     const [rootName, childName, endName] = names;
     const [startIndex, middleIndex, endIndex] = indices;
     const start = points[startIndex];
@@ -185,10 +231,28 @@ export class Avatar3D {
     const end = points[endIndex];
     if (!start || !middle || !end) return;
 
-    const rootAngle = segmentAngle(start, middle);
-    const childWorldAngle = segmentAngle(middle, end);
-    this.setBoneAngle(rootName, rootAngle);
-    this.setBoneAngle(childName, childWorldAngle - rootAngle);
+    const key = `${rootName}:${childName}`;
+    const observed = {
+      upper: pointDistance(start, middle),
+      lower: pointDistance(middle, end),
+    };
+    const previous = this.chainLengths.get(key) ?? observed;
+    const lengths = {
+      upper: THREE.MathUtils.lerp(previous.upper, observed.upper, 0.12),
+      lower: THREE.MathUtils.lerp(previous.lower, observed.lower, 0.12),
+    };
+    this.chainLengths.set(key, lengths);
+    const solution = solveTwoBoneIK(start, middle, end, lengths, kind === "leg" ? 2.35 : 2.68);
+    if (!solution) return;
+
+    const confidence = clamp(Math.min(
+      start.visibility ?? 1,
+      middle.visibility ?? 1,
+      end.visibility ?? 1,
+    ), 0, 1);
+    const strength = 0.18 + confidence * 0.34;
+    this.setBoneAngle(rootName, solution.root, strength, -2.85, 2.85);
+    this.setBoneAngle(childName, solution.child, strength, -2.68, 2.68);
 
     const depthGain = 2.4;
     const rootDepth = clamp(-(start.z - torsoDepth) * depthGain, -0.9, 1.05);
@@ -199,15 +263,50 @@ export class Avatar3D {
     this.setBoneDepth(endName, endDepth);
   }
 
+  driveHands(hands, points) {
+    for (const hand of hands ?? []) {
+      const side = hand.side;
+      if (side !== "Left" && side !== "Right") continue;
+      const poseIndices = side === "Left" ? [13, 15] : [14, 16];
+      const elbow = points[poseIndices[0]];
+      const wrist = points[poseIndices[1]];
+      const palm = hand.landmarks?.[9];
+      if (!elbow || !wrist || !palm) continue;
+
+      const forearmAngle = segmentAngle(elbow, wrist);
+      const palmAngle = segmentAngle(hand.landmarks[0], palm);
+      const wristBend = shortestAngleDelta(forearmAngle, palmAngle);
+      const confidence = clamp(hand.score ?? 0.7, 0.2, 1);
+      this.setBoneAngle(`${side}Hand`, wristBend, 0.2 + confidence * 0.34, -1.05, 1.05);
+
+      const curl = clamp(hand.gesture?.curl ?? 0, 0, 1);
+      const pinch = clamp(hand.gesture?.pinch ?? 0, 0, 1);
+      this.setBoneAxis(`${side}Fingers`, "x", -curl * 1.18, 0.28 + confidence * 0.25, -1.28, 0.12);
+      const thumbRest = this.rest[`${side}Thumb`]?.rotation.z ?? 0;
+      const direction = side === "Left" ? 1 : -1;
+      this.setBoneAngle(
+        `${side}Thumb`,
+        thumbRest - direction * pinch * 0.58,
+        0.28 + confidence * 0.25,
+        direction > 0 ? -0.15 : -1.3,
+        direction > 0 ? 1.3 : 0.15,
+      );
+
+      const handDepth = clamp(-((hand.landmarks[0].z ?? 0) * 2.8), -0.55, 0.72);
+      this.setBoneDepth(`${side}Hand`, handDepth, 0.42);
+    }
+  }
+
   updateRig(body, face, now) {
     const points = body.points;
     if (!points?.length) return;
     const torsoDepth = averageDepth(points, [11, 12, 23, 24]);
 
-    this.driveChain(points, ["LeftUpperArm", "LeftLowerArm", "LeftHand"], [11, 13, 15], torsoDepth);
-    this.driveChain(points, ["RightUpperArm", "RightLowerArm", "RightHand"], [12, 14, 16], torsoDepth);
-    this.driveChain(points, ["LeftUpperLeg", "LeftLowerLeg", "LeftFoot"], [23, 25, 27], torsoDepth);
-    this.driveChain(points, ["RightUpperLeg", "RightLowerLeg", "RightFoot"], [24, 26, 28], torsoDepth);
+    this.driveChain(points, ["LeftUpperArm", "LeftLowerArm", "LeftHand"], [11, 13, 15], torsoDepth, "arm");
+    this.driveChain(points, ["RightUpperArm", "RightLowerArm", "RightHand"], [12, 14, 16], torsoDepth, "arm");
+    this.driveChain(points, ["LeftUpperLeg", "LeftLowerLeg", "LeftFoot"], [23, 25, 27], torsoDepth, "leg");
+    this.driveChain(points, ["RightUpperLeg", "RightLowerLeg", "RightFoot"], [24, 26, 28], torsoDepth, "leg");
+    this.driveHands(body.hands, points);
 
     this.setBoneAngle("Spine", -body.angle * 0.16, 0.28);
     this.setBoneAngle("Chest", -body.angle * 0.12, 0.28);
