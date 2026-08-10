@@ -1,6 +1,15 @@
 # 奶蛙相机
 
-一个手机优先的实时角色相机原型。它使用 MediaPipe Pose Landmarker 在浏览器本地识别人体关键点：只有头肩入镜时自动补全肚子和腿，拍到更多身体后再平滑切换为真实比例。支持照片上传、三档弹性效果、前后摄像头切换和成片保存。
+一个手机优先的实时 3D 角色相机原型。浏览器会在本地识别人的身体和面部，把画面中的人实时变成大肚子、细腿、绿眼眶的奶蛙角色。
+
+## 现在能做什么
+
+- 半身入镜即可识别，并自动补全画面外的肚子和腿。
+- MediaPipe Pose Landmarker 的 33 个身体关键点驱动 17 根角色骨骼。
+- MediaPipe Face Landmarker 驱动眨眼、张嘴和左右微笑表情。
+- 手臂、腿和身体使用真实 3D 深度，能表现手在肚子前后移动的遮挡关系。
+- 支持摄像头实时预览、照片上传、前后摄像头切换和成片保存。
+- 识别与渲染全部在浏览器本地完成，不上传用户图像。
 
 ## 本地运行
 
@@ -9,17 +18,20 @@ npm install
 npm run dev
 ```
 
-电脑浏览器打开终端显示的地址即可。手机摄像头要求 HTTPS 或 `localhost`；同一局域网直接访问电脑 IP 时，部分手机浏览器会拒绝相机权限，可以先用“从相册选照片”验证效果。
+手机摄像头需要 HTTPS 或 `localhost`。GitHub Pages 公网版本使用 HTTPS，可直接申请摄像头权限。
 
-## 当前范围
+## 3D 角色资源
 
-- 单人效果最好；露出脸和双肩即可实时变身，全身入镜时比例会更准确。
-- 人体识别模型和运行库首次从 Google / jsDelivr 加载，之后刷新会使用浏览器缓存。
-- 图像和人体关键点只在浏览器中处理，不会上传到项目服务器。
+- 运行时模型：`public/assets/naiwa-rig.glb`
+- 模型生成脚本：`scripts/generate-avatar.mjs`
+- 结构验证脚本：`scripts/validate-avatar.mjs`
 
-## 角色素材
+重新生成并验证模型：
 
-- 正式透明素材：`public/assets/naiwa.png`
-- 色键源图：`public/assets/naiwa-chroma.png`
+```bash
+npm run generate:avatar
+npm run validate:avatar
+npm run build
+```
 
-角色图由内置图像生成工具根据用户提供的三张角色参考图生成，再通过本地洋红色键控去除背景。
+当前 GLB 包含蒙皮网格、17 根骨骼、身体遮挡代理，以及 `eyeBlinkLeft`、`eyeBlinkRight`、`jawOpen`、`mouthSmileLeft`、`mouthSmileRight`、`bellyPuff` 六个形变通道。

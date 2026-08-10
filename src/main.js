@@ -1,13 +1,17 @@
 import "./style.css";
+import { Avatar3D } from "./avatar3d.js";
 
 const MEDIAPIPE_MODULE = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/+esm";
 const MEDIAPIPE_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm";
 const POSE_MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+const FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
 const video = document.querySelector("#camera");
 const uploadedPhoto = document.querySelector("#uploaded-photo");
 const canvas = document.querySelector("#stage");
 const ctx = canvas.getContext("2d", { alpha: false });
+const avatarCanvas = document.querySelector("#avatar-stage");
+const avatar3D = new Avatar3D(avatarCanvas);
 const welcomeOverlay = document.querySelector("#welcome-overlay");
 const startButton = document.querySelector("#start-button");
 const uploadInput = document.querySelector("#upload-input");
@@ -34,15 +38,21 @@ const state = {
   facingMode: "user",
   sourceMode: "camera",
   poseLandmarker: null,
+  faceLandmarker: null,
   landmarkerMode: "VIDEO",
   modelPromise: null,
   modelFailed: false,
   latestPose: null,
+  latestFace: null,
   smoothPose: null,
   latestPoseAt: 0,
+  latestFaceAt: 0,
   lastVideoTime: -1,
   lastDetectionAt: 0,
+  lastFaceDetectionAt: 0,
+  lastFaceVideoTime: -1,
   detecting: false,
+  detectingFace: false,
   animationId: 0,
   effect: "soft",
   captureUrl: null,
@@ -92,7 +102,7 @@ async function loadModel() {
   setStatus("正在叫醒奶蛙…", "warn");
   state.modelPromise = (async () => {
     try {
-      const { FilesetResolver, PoseLandmarker } = await import(MEDIAPIPE_MODULE);
+      const { FilesetResolver, PoseLandmarker, FaceLandmarker } = await import(/* @vite-ignore */ MEDIAPIPE_MODULE);
       const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM);
       try {
         state.poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
@@ -114,6 +124,37 @@ async function loadModel() {
           minTrackingConfidence: 0.45,
         });
       }
+
+      try {
+        try {
+          state.faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: FACE_MODEL, delegate: "GPU" },
+            runningMode: "VIDEO",
+            numFaces: 1,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
+            minFaceDetectionConfidence: 0.45,
+            minFacePresenceConfidence: 0.45,
+            minTrackingConfidence: 0.45,
+          });
+        } catch (gpuError) {
+          console.warn("GPU face tracking unavailable, retrying on CPU", gpuError);
+          state.faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: FACE_MODEL, delegate: "CPU" },
+            runningMode: "VIDEO",
+            numFaces: 1,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
+            minFaceDetectionConfidence: 0.4,
+            minFacePresenceConfidence: 0.4,
+            minTrackingConfidence: 0.4,
+          });
+        }
+      } catch (faceError) {
+        // Body tracking is still useful on devices that cannot afford a second model.
+        console.warn("Face expressions unavailable; continuing with body tracking", faceError);
+        state.faceLandmarker = null;
+      }
       state.landmarkerMode = "VIDEO";
       state.modelFailed = false;
       setStatus("对准脸和双肩", "warn");
@@ -132,7 +173,10 @@ async function loadModel() {
 
 async function setLandmarkerMode(mode) {
   if (!state.poseLandmarker || state.landmarkerMode === mode) return;
-  await state.poseLandmarker.setOptions({ runningMode: mode });
+  await Promise.all([
+    state.poseLandmarker.setOptions({ runningMode: mode }),
+    state.faceLandmarker?.setOptions({ runningMode: mode }),
+  ]);
   state.landmarkerMode = mode;
 }
 
@@ -148,8 +192,10 @@ async function startCamera() {
   state.started = true;
   state.sourceMode = "camera";
   state.latestPose = null;
+  state.latestFace = null;
   state.smoothPose = null;
   state.lastVideoTime = -1;
+  state.lastFaceVideoTime = -1;
   flipLabel.textContent = "翻转";
   dismissWelcome();
   setStatus("正在打开相机…", "warn");
@@ -192,6 +238,7 @@ async function useUploadedFile(file) {
   await uploadedPhoto.decode();
   state.sourceMode = "image";
   state.latestPose = null;
+  state.latestFace = null;
   state.smoothPose = null;
   flipLabel.textContent = "相机";
   setStatus("正在识别照片…", "warn");
@@ -202,6 +249,7 @@ async function useUploadedFile(file) {
       await setLandmarkerMode("IMAGE");
       const result = model.detect(uploadedPhoto);
       acceptPoseResult(result);
+      if (state.faceLandmarker) acceptFaceResult(state.faceLandmarker.detect(uploadedPhoto));
       if (!state.latestPose) setStatus("没看清人，换张全身照试试", "warn");
     } catch (error) {
       console.error(error);
@@ -240,6 +288,24 @@ function acceptPoseResult(result) {
   }
 }
 
+function acceptFaceResult(result) {
+  const landmarks = result?.faceLandmarks?.[0];
+  const categories = result?.faceBlendshapes?.[0]?.categories ?? [];
+  if (!landmarks) {
+    state.latestFace = null;
+    return;
+  }
+
+  state.latestFace = {
+    landmarks,
+    blendShapes: Object.fromEntries(
+      categories.map((category) => [category.categoryName || category.displayName, category.score]),
+    ),
+    matrix: result?.facialTransformationMatrixes?.[0] ?? null,
+  };
+  state.latestFaceAt = performance.now();
+}
+
 function getSource() {
   return state.sourceMode === "camera" ? video : uploadedPhoto;
 }
@@ -276,6 +342,7 @@ function mapLandmark(point, transform) {
   return {
     x,
     y: transform.y + point.y * transform.sourceHeight * transform.scale,
+    z: point.z ?? 0,
     visibility: point.visibility ?? 1,
   };
 }
@@ -377,6 +444,8 @@ function estimateBody(pose, transform) {
     visibleWidth: Math.max(maxX - minX, shoulderSpan * 1.08),
     angle: shoulderAngle,
     mode,
+    points,
+    motion: state.motion,
   };
 }
 
@@ -450,18 +519,30 @@ function renderFrame(now = performance.now()) {
 
   let transform = null;
   if (sourceReady) transform = drawCover(source);
-  else drawEmptyStage(now);
+  else {
+    avatar3D.clear();
+    drawEmptyStage(now);
+  }
 
   if (transform) {
     const poseFresh = state.latestPose && (state.sourceMode === "image" || now - state.latestPoseAt < 800);
     const body = poseFresh ? estimateBody(state.latestPose, transform) : null;
     if (body) {
-      drawFrog(body, now);
+      const faceFresh = state.latestFace && (state.sourceMode === "image" || now - state.latestFaceAt < 800);
+      const rendered3D = avatar3D.render(
+        body,
+        faceFresh ? state.latestFace : null,
+        now,
+        canvas.width,
+        canvas.height,
+      );
+      if (!rendered3D) drawFrog(body, now);
       bodyGuide.classList.add("found");
       if (body.mode === "full") setStatus("实时 · 全身奶蛙", "ready");
       else if (body.mode === "three-quarter") setStatus("实时 · 自动补全腿", "ready");
       else setStatus("实时 · 半身奶蛙", "ready");
     } else {
+      avatar3D.clear();
       bodyGuide.classList.remove("found");
       if (state.modelFailed) {
         const fallbackHeight = canvas.height * 0.67;
@@ -479,7 +560,10 @@ function renderFrame(now = performance.now()) {
     }
   }
 
-  if (state.sourceMode === "camera") detectVideoPose(now);
+  if (state.sourceMode === "camera") {
+    detectVideoPose(now);
+    detectVideoFace(now);
+  }
   state.animationId = requestAnimationFrame(renderFrame);
 }
 
@@ -499,6 +583,21 @@ async function detectVideoPose(now) {
   }
 }
 
+async function detectVideoFace(now) {
+  if (!state.faceLandmarker || state.landmarkerMode !== "VIDEO" || state.detectingFace || video.readyState < 2) return;
+  if (video.currentTime === state.lastFaceVideoTime || now - state.lastFaceDetectionAt < 50) return;
+  state.detectingFace = true;
+  state.lastFaceVideoTime = video.currentTime;
+  state.lastFaceDetectionAt = now;
+  try {
+    acceptFaceResult(state.faceLandmarker.detectForVideo(video, now));
+  } catch (error) {
+    console.warn("Face frame skipped", error);
+  } finally {
+    state.detectingFace = false;
+  }
+}
+
 function capturePhoto() {
   if (!state.started) {
     showToast("先打开相机呀");
@@ -509,6 +608,7 @@ function capturePhoto() {
     { duration: 180, easing: "ease-out" },
   );
 
+  avatar3D.compositeInto(ctx, canvas.width, canvas.height);
   canvas.toBlob((blob) => {
     if (!blob) return;
     if (state.captureUrl) URL.revokeObjectURL(state.captureUrl);
@@ -582,6 +682,7 @@ window.addEventListener("beforeunload", () => {
   stopCamera();
   clearUploadUrl();
   if (state.captureUrl) URL.revokeObjectURL(state.captureUrl);
+  avatar3D.dispose();
 });
 
 frog.addEventListener("load", () => renderFrame());
@@ -591,6 +692,7 @@ frog.addEventListener("error", () => {
 });
 
 resizeCanvas();
+avatar3D.load(`${import.meta.env.BASE_URL}assets/naiwa-rig.glb`);
 // Warm up the tracking runtime before the camera permission tap. This removes
 // most of the first-use delay while keeping the camera closed until requested.
 window.setTimeout(loadModel, 250);
